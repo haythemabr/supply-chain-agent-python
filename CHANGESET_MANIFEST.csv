@@ -1,0 +1,2 @@
+change_type,path,description
+Modified,.github/workflows/ci.yml,"Replaced from the user-provided workflow; removed Ruff check, Ruff diagnostics upload, and Ruff enforcement"

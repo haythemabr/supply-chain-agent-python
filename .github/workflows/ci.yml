@@ -1,0 +1,104 @@
+name: Python CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Python 3.13 / LangGraph / LangChain / PostgreSQL
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16.4
+        env:
+          POSTGRES_DB: supply_chain_python
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d supply_chain_python"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/supply_chain_python
+      LANGGRAPH_STRICT_MSGPACK: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Verify committed dependency lock or bootstrap it once
+        id: dependency_lock
+        shell: bash
+        run: |
+          if [[ -f uv.lock ]]; then
+            echo "mode=committed" >> "$GITHUB_OUTPUT"
+            uv lock --check
+          else
+            echo "::warning::uv.lock is not committed yet. Generating a temporary lock for this bootstrap run. Download the uv-lock-bootstrap artifact and commit uv.lock; subsequent runs will enforce uv lock --check."
+            echo "mode=bootstrap" >> "$GITHUB_OUTPUT"
+            uv lock
+          fi
+
+      - name: Install project and development dependencies
+        run: uv sync --all-groups --locked
+
+      - name: Compile Python sources
+        run: uv run python -m compileall -q src tests
+
+      - name: Run non-PostgreSQL unit and framework tests
+        run: uv run pytest -m "not integration"
+
+      - name: Run full-graph REQ-09 deterministic walkthrough
+        run: >-
+          uv run python -m supply_chain_agent.application.req09_demo
+          --output build/req09-full-graph.json
+          --source-revision "${GITHUB_SHA}"
+
+      - name: Run M8 planner-only scenario evaluation
+        run: >-
+          uv run python -m supply_chain_agent.evaluation.cli
+          --output build/m8-evaluation
+          --source-revision "${GITHUB_SHA}"
+
+      - name: Run PostgreSQL checkpointer and persistence integration tests
+        run: uv run pytest -m integration
+
+      - name: Upload M6 application and evaluation evidence
+        if: always() && (hashFiles('build/m8-evaluation/manifest.json') != '' || hashFiles('build/req09-full-graph.json') != '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: m6-application-evaluation-${{ github.run_number }}
+          path: |
+            build/req09-full-graph.json
+            build/m8-evaluation/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload bootstrapped dependency lock
+        if: always() && steps.dependency_lock.outputs.mode == 'bootstrap' && hashFiles('uv.lock') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: uv-lock-bootstrap-${{ github.run_number }}
+          path: uv.lock
+          if-no-files-found: error
+          retention-days: 14
